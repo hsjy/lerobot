@@ -39,6 +39,22 @@ The base install is lightweight. Add the extras you need, for example `pip insta
 > [!IMPORTANT]
 > For detailed installation guide, please see the [Installation Documentation](https://huggingface.co/docs/lerobot/installation).
 
+## Local Development (this checkout)
+
+This checkout is a local development copy tracking upstream [`huggingface/lerobot`](https://github.com/huggingface/lerobot). Use `uv` for all Python commands:
+
+```bash
+uv sync --locked --extra test --extra dev   # development environment
+uv run pytest tests -svv                    # test suite
+pre-commit run --all-files                  # lint, format, type checks
+```
+
+- **Agent / project management:** [`AGENTS.md`](./AGENTS.md) (architecture, code rules, Git workflow, task process), [`TODO.md`](./TODO.md), [`DEVELOPMENT_LOG.md`](./DEVELOPMENT_LOG.md).
+- **Local addition:** [`examples/act_server/`](./examples/act_server/README.md) — an ACT inference server compatible with the ROS2 ACT client, loading LeRobot `pretrained_model/` checkpoints.
+- **User guide:** [`AGENT_GUIDE.md`](./AGENT_GUIDE.md) covers SO-101 setup, recording, policy selection, training duration and evaluation.
+
+> Training artifacts are written to `outputs/` (git-ignored). Do not commit checkpoints, datasets, `__pycache__/`, or generated `*_pb2*.py` files.
+
 ## Robots & Control
 
 <div align="center">

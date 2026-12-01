@@ -1,0 +1,46 @@
+# 待办清单（TODO.md）
+
+> 状态说明：`TODO` 待开始 · `IN_PROGRESS` 进行中 · `BLOCKED` 受阻 · `DONE` 已完成
+> 优先级：`P0` 紧急/阻塞 · `P1` 重要 · `P2` 一般/优化
+> 规则：完成任务后更新状态并同步 `DEVELOPMENT_LOG.md`；已完成的旧事项可移入文末「已完成」。
+
+## 一、进行中 / 待决策
+
+| ID | 优先级 | 类型 | 事项 | 状态 | 备注 |
+| --- | --- | --- | --- | --- | --- |
+| T-001 | P0 | chore | 决定 `examples/act_server/` 的归属：提交为正式示例，或继续作为本地实验 | TODO | 当前为用户未跟踪文件，**不得擅自提交或删除** |
+| T-002 | P1 | test | 补齐 ACT 推理服务协议 smoke test | TODO | `examples/act_server/README.md` 引用的 `test_client_protocol.py` 不存在 |
+| T-003 | P1 | chore | 评估并同步 `origin/main`（本地落后 58 个提交） | TODO | 需用户确认；同步前检查工作区，避免影响未提交内容 |
+| T-004 | P1 | docs | 将 `examples/act_server/` 纳入示例索引/文档 | TODO | 说明检查点来源、相机名、控制频率和 ROS2 客户端兼容性 |
+| T-005 | P2 | test | 为 ACT 服务增加 CPU/GPU 双路径验证 | TODO | `--device cpu` 需覆盖 `device_processor` 覆盖逻辑 |
+
+## 二、待开发功能
+
+| ID | 优先级 | 功能 | 状态 | 说明 |
+| --- | --- | --- | --- | --- |
+| F-001 | P1 | ACT 服务多阶段（`--stage_ckpts`）回归测试 | TODO | 覆盖 `stage` 选择、默认阶段和多模型常驻 |
+| F-002 | P2 | ACT 服务健康检查/指标输出 | TODO | 可复用 `ping`；评估是否需要延迟、QPS 统计 |
+| F-003 | P2 | 协议版本字段 | TODO | 当前 `hello` 无版本号；变更协议时需评估 ROS2 客户端兼容性 |
+
+## 三、已发现的 Bug / 问题
+
+| ID | 优先级 | 问题 | 状态 | 证据 / 影响 |
+| --- | --- | --- | --- | --- |
+| B-001 | P1 | ACT 服务缺少 README 中描述的 `test_client_protocol.py` | TODO | `find examples/act_server -type f` 仅发现 `README.md`、`lerobot_act_server.py`（`__pycache__` 已忽略）；smoke test 命令不可直接运行 |
+| B-002 | P2 | ACT 服务无 CI 覆盖 | TODO | `examples/` 不在 pytest 分层中；协议回归只能手工执行 |
+| B-003 | P2 | pickle 反序列化存在安全边界 | BLOCKED | 属协议设计限制，文档已注明仅限可信网络；改造需与 ROS2 客户端同步，暂不处理 |
+
+## 四、工程与流程
+
+| ID | 优先级 | 事项 | 状态 | 说明 |
+| --- | --- | --- | --- | --- |
+| E-001 | P1 | 每次任务前检查 `git status` / 分支 / 最近提交 | DONE | 已写入 `AGENTS.md` 第 7、8 节 |
+| E-002 | P1 | 建立开发日志与待办维护机制 | DONE | 本次初始化完成 |
+| E-003 | P2 | 定期检查文档与代码一致性 | TODO | 发现不一致先记录，不静默修改 |
+| E-004 | P2 | 为本地增量功能建立独立分支 | TODO | 建议后续 `feat/act-server` 等分支开发 |
+
+## 五、已完成
+
+| ID | 完成日期 | 事项 |
+| --- | --- | --- |
+| D-001 | 2026-12-01 | 初始化 `AGENTS.md` 管理规范、`DEVELOPMENT_LOG.md`、`TODO.md`，并增补 `README.md` 本地开发说明 |

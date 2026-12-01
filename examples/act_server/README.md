@@ -1,0 +1,87 @@
+# LeRobot ACT inference server
+
+A drop-in server for the ROS2 ACT client in
+`ros2_humble/act_scripts/ros2_act_client.py`. The wire protocol (8-byte
+big-endian length + pickle), request/response fields, and `hello`/`info`
+schema are unchanged; only the model layer is different:
+
+* checkpoint: a LeRobot `pretrained_model/` directory (`config.json`,
+  `model.safetensors`, `policy_preprocessor.*`, `policy_postprocessor.*`)
+  instead of `policy_best.ckpt` + `dataset_stats.pkl`;
+* normalization: the checkpoint's saved processor pipelines (VISUAL / STATE /
+  ACTION stats) instead of manually loaded `dataset_stats.pkl`;
+* inference: `predict_action_chunk(batch)` on a dict batch instead of
+  `policy(qpos, images)`.
+
+The existing ROS2 client therefore keeps working as-is.
+
+## Run
+
+Inside the GPU container, using the LeRobot environment:
+
+```bash
+/root/miniconda3/envs/lerobot/bin/python \
+  /workspace/lerobot/examples/act_server/lerobot_act_server.py \
+  --ckpt /workspace/lerobot/outputs/<run>/checkpoints/008000/pretrained_model \
+  --camera_names front wrist \
+  --device cuda \
+  --host 0.0.0.0 --port 5555
+```
+
+Multi-stage mode (all checkpoints stay resident, the request's `"stage"`
+selects one):
+
+```bash
+... --stage_ckpts \
+      grasp=/path/to/grasp/pretrained_model,\
+      feed=/path/to/feed/pretrained_model,\
+      return=/path/to/return/pretrained_model \
+    --default_stage grasp
+```
+
+`--camera_names` defaults to every visual feature declared by the checkpoint.
+Camera names must match the `observation.images.<name>` keys exactly.
+
+## Protocol
+
+```
+hello           -> {"type": "info", chunk_size, state_dim, action_dim,
+                    camera_names, image_h, image_w, stages, default_stage}
+ping            -> {"type": "pong", time}
+request_chunk   {"request_id", "qpos", "images": {name: {data, dtype, shape}},
+                 "chunk_size", "stage"}
+                -> {"type": "action_chunk", "request_id", "action_chunk",
+                    "infer_ms", "stage", "timestamp"}
+```
+
+`action_chunk` is `chunk_size x action_dim` absolute joint targets in robot
+units, already un-normalized by the checkpoint's postprocessor.
+
+## Client-side contract
+
+* Images: RGB `uint8`, `(H, W, 3)`; the server resizes to the checkpoint's
+  resolution with `INTER_AREA`. Pass `--swap_rb` only if the training data was
+  recorded BGR.
+* `qpos`: `state_dim` floats ordered exactly like the training data's
+  `observation.state`.
+* `--control_frequency` must match the training fps (the checkpoint above was
+  trained at 30 Hz).
+
+## Notes
+
+* `--device` also overrides the device baked into the checkpoint's
+  preprocessor (`device_processor`), so `--device cpu` works on CPU-only hosts.
+* Images travel over the wire as `uint8`, so predictions differ from a direct
+  float-image policy call by roughly quantization noise (a few 1e-5).
+* The pickle protocol is only safe on a trusted host/network. Keep the port on
+  `127.0.0.1` (host networking) or an internal network.
+
+## Smoke test
+
+Start the server, then from the ROS2 container:
+
+```bash
+python3 test_client_protocol.py --host 127.0.0.1 --port 5555 --stages ""
+```
+
+It checks `hello`, the info schema, and that a full action chunk comes back.
