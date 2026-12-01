@@ -42,6 +42,53 @@ selects one):
 `--camera_names` defaults to every visual feature declared by the checkpoint.
 Camera names must match the `observation.images.<name>` keys exactly.
 
+## Keyboard checkpoint switching
+
+`lerobot_act_server_switch.py` speaks the same protocol but registers several
+checkpoints and switches the active one from the server terminal. It discovers
+`<ckpt_root>/*/checkpoints/last/pretrained_model` (only each task's `last`
+symlink) and binds them to `1`, `2`, ... in alphabetical task order. For
+`outputs/20261129/part` that is:
+
+```text
+1  feed_to_mouth        4  return_from_feeding
+2  pick_from_feeding    5  return_from_pick
+3  pick_from_home       6  return_from_random
+```
+
+```bash
+python examples/act_server/lerobot_act_server_switch.py \
+  --ckpt_root outputs/20261129/part \
+  --device cuda --host 0.0.0.0 --port 5555
+```
+
+In the server terminal, no Enter is needed:
+
+```text
+1-6  switch to that checkpoint
+?    print the binding menu
+l    print the active checkpoint and resident cache
+q    shut the server down
+```
+
+Keyboard input requires a TTY, so run the container with `-it` (or
+`docker exec -it`). Useful options:
+
+- `--bindings "1=feed_to_mouth,2=pick_from_home"` — explicit `key=task` or
+  `key=/path/to/pretrained_model` mapping instead of auto-discovery.
+- `--default_key 3` — checkpoint loaded at startup (default: first binding).
+- `--cache_size 3` — keep the 3 most recently used models resident (LRU);
+  `0` keeps every loaded model. While a new model loads, the old one keeps
+  serving, so peak usage is roughly cache size + 1.
+- `--list_bindings` — print the resolved mapping and exit without loading
+  weights.
+
+The `stage` field in `request_chunk` is ignored: the keyboard-selected
+checkpoint answers every request and is reported back in the response's
+`stage` field. All switchable checkpoints must share the same camera, state,
+action and chunk-size contract; a mismatch is rejected and the active model is
+kept.
+
 ## Protocol
 
 ```

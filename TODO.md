@@ -8,11 +8,11 @@
 
 | ID | 优先级 | 类型 | 事项 | 状态 | 备注 |
 | --- | --- | --- | --- | --- | --- |
-| T-001 | P0 | chore | 决定 `examples/act_server/` 的归属：提交为正式示例，或继续作为本地实验 | TODO | 当前为用户未跟踪文件，**不得擅自提交或删除** |
 | T-002 | P1 | test | 补齐 ACT 推理服务协议 smoke test | TODO | `examples/act_server/README.md` 引用的 `test_client_protocol.py` 不存在 |
-| T-003 | P1 | chore | 评估并同步 `origin/main`（本地落后 58 个提交） | TODO | 需用户确认；同步前检查工作区，避免影响未提交内容 |
+| T-003 | P1 | chore | 评估同步 `upstream/main`（`develop` 落后 58 个提交） | TODO | 需用户确认；同步前检查工作区，避免影响未提交内容 |
 | T-004 | P1 | docs | 将 `examples/act_server/` 纳入示例索引/文档 | TODO | 说明检查点来源、相机名、控制频率和 ROS2 客户端兼容性 |
 | T-005 | P2 | test | 为 ACT 服务增加 CPU/GPU 双路径验证 | TODO | `--device cpu` 需覆盖 `device_processor` 覆盖逻辑 |
+| T-006 | P1 | test | 在目标 GPU 环境用真实权重验证键盘切换服务 | TODO | 本机仅用假引擎验证了切换/协议逻辑，未加载真实 ACT 权重 |
 
 ## 二、待开发功能
 
@@ -44,3 +44,5 @@
 | ID | 完成日期 | 事项 |
 | --- | --- | --- |
 | D-001 | 2026-12-01 | 初始化 `AGENTS.md` 管理规范、`DEVELOPMENT_LOG.md`、`TODO.md`，并增补 `README.md` 本地开发说明 |
+| D-002 | 2026-12-01 | `examples/act_server/` 已随 `4211ec151` 提交（原 T-001） |
+| D-003 | 2026-12-01 | 新增 `lerobot_act_server_switch.py`：6 个 `last` 权重、数字键 1-6 切换、懒加载 LRU 缓存；切换/缓存/按键/socket 协议已用假引擎测试通过 |

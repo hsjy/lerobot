@@ -26,7 +26,7 @@
 ## 2026-12-01 — 初始化 AI Agent 项目开发管理机制
 
 - **任务类型**：docs
-- **对应 Commit**：未提交（等待用户确认）
+- **对应 Commit**：`4211ec151`（`init agent and add lerobot server.`）
 
 - **修改文件**：
   - `AGENTS.md` — 保留原有上游说明，追加「本地 AI Agent 项目开发管理规范」共 10 节：项目简介与总体架构、开发环境与运行方式、核心模块、重要接口/协议/配置文件、代码修改规范、测试与验证要求、Git 规范、标准工作流程、禁止事项、管理文档维护。
@@ -61,3 +61,50 @@
   4. 为 `examples/act_server/` 增加最小协议回归测试，并验证 CPU/GPU 两种设备路径。
 
 - **相关 Git 状态**：分支 `main`；工作区仅有本次文档修改和原有未跟踪目录 `examples/act_server/`。
+
+---
+
+## 2026-12-01 — 新增键盘切换 ACT 服务端
+
+- **任务类型**：feat
+- **对应 Commit**：未提交（等待用户确认）
+
+- **修改文件**：
+  - `examples/act_server/lerobot_act_server_switch.py` — 新建。复用 `lerobot_act_server.py` 的 `ACTEngine`、`recv_msg`、`send_msg` 和 socket 协议；新增键盘切换、懒加载 LRU 缓存、契约校验和服务端生命周期管理。
+  - `examples/act_server/README.md` — 增加「Keyboard checkpoint switching」章节：默认发现规则、键位、运行命令、`--bindings`/`--default_key`/`--cache_size`/`--list_bindings`、TTY 要求和协议行为。
+  - `TODO.md` — 将 `examples/act_server/` 归属标记为已完成；新增真实权重验证和键盘切换完成项。
+  - `DEVELOPMENT_LOG.md` — 修正上一条记录的 Commit ID，并追加本记录。
+
+- **修改原因**：
+  - 需要在 6 个分任务 ACT 权重之间快速切换，用于真实机器人分阶段执行与调试。
+  - 原有 `--stage_ckpts` 是启动时静态配置，无法在运行中用键盘即时切换。
+  - `outputs/20261129/part` 下每个任务只应使用 `checkpoints/last`，避免把中间步数全部注册。
+
+- **技术方案**：
+  - 默认只发现 `<ckpt_root>/*/checkpoints/last/pretrained_model`，按任务名排序映射到 `1`-`6`；`last` 为软链接时解析到真实步数目录。
+  - `SwitchableEnginePool`：`OrderedDict` 实现 LRU；默认 `cache_size=3`，0 表示不限制；加载新模型在推理锁之外进行，旧模型继续服务；切换在锁内原子生效。
+  - 推理期间持有池锁，避免切换/淘汰发生在请求中途；所有 checkpoint 必须满足相同的相机、state、action、chunk 契约，否则拒绝切换并保留当前模型。
+  - 键盘线程使用 `termios` cbreak + `select` 读取单键：`1`-`6` 切换，`?` 菜单，`l` 状态，`q` 退出；非 TTY 时禁用并提示。
+  - socket 协议与原服务完全一致；`request_chunk.stage` 被忽略，键盘选中的 checkpoint 为唯一权威，响应中的 `stage` 返回当前任务名。
+  - 支持 `--bindings "key=task_or_path"` 显式映射、`--default_key` 启动模型、`--list_bindings` 仅打印映射。
+
+- **测试方式与结果**：
+  - `uvx ruff format` + `uvx ruff check examples/act_server/lerobot_act_server_switch.py`：通过。
+  - `py_compile`：通过（使用 `PYTHONPYCACHEPREFIX=/tmp`，避免写入 root 所有的 `examples/act_server/__pycache__`）。
+  - `--list_bindings`：正确解析 6 个任务，均指向 `030000`。
+  - `/tmp/test_switch_logic.py`：用假引擎验证默认加载、切换、LRU 淘汰（1→2→3→1）、推理返回 `(100,7)`、`l`/`?`/未知键/`q` 按键处理、Unix socket 的 `hello`/`ping`/`request_chunk` 协议：全部通过。
+  - `/tmp/test_switch_edges.py`：验证契约不一致时拒绝切换且保留当前模型，非法/重复/保留键映射被拒绝：通过。
+  - **未验证**：本机 `.venv` 为 Python 3.14，项目要求 3.12+，现有 `PreTrainedConfig.from_pretrained` 在该解释器下触发 draccus/argparse 的 `Dict|None is not callable` 错误，因此未在本机加载真实 ACT 权重。用户已说明目标环境正常，需在目标 3.12/3.13 GPU 环境做一次真实权重冒烟。
+
+- **遗留问题**：
+  - 真实权重加载、键盘切换和 ACT 推理尚未在本机验证（原因同上）。
+  - `examples/act_server/README.md` 引用的 `test_client_protocol.py` 仍不存在。
+  - 键盘切换脚本没有纳入 CI，依赖手工验证。
+
+- **下一步计划**：
+  1. 在目标 GPU 环境运行 `--list_bindings` 和实际服务，按 `1`-`6` 切换并确认 `stage` 与推理延迟。
+  2. 补充 `test_client_protocol.py`，覆盖 `hello`、`ping`、`request_chunk` 和切换后的 `stage`。
+  3. 验证 `--cache_size 3` 下的显存峰值和切换耗时。
+  4. 验证通过后提交，建议信息：`feat: add keyboard-switchable ACT inference server`。
+
+- **相关 Git 状态**：分支 `develop`；新增脚本与文档修改尚未提交。
