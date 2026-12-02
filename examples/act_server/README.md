@@ -89,6 +89,47 @@ checkpoint answers every request and is reported back in the response's
 action and chunk-size contract; a mismatch is rejected and the active model is
 kept.
 
+## Meal-state gate (vision-based switch limits)
+
+Feeding-related switches can be blocked when the plate is missing or has no
+food. Before switching, the server asks the vision service for the current
+stable state (`GET /state`, default `http://127.0.0.1:8010/state`):
+
+| Task label | Rule |
+| --- | --- |
+| `pick_from_home` | requires food on the plate; otherwise the switch is refused |
+| `pick_from_feeding` | requires food on the plate; otherwise refused **and the server switches to `return_from_feeding`** |
+
+Example terminal output:
+
+```text
+[gate] 当前餐盘没有食物，拒绝切换到 pick_from_feeding（state=plate_empty plate=True food=False）
+[gate] 自动回位：切换到 [4] return_from_feeding
+```
+
+All other checkpoints (including every `return_*`) switch as before. When the
+vision service is unreachable the switch is refused (fail-closed); pass
+`--meal_gate_fail_open` to allow it instead.
+
+Useful options:
+
+- `--meal_gate_url URL` — state endpoint (default `http://127.0.0.1:8010/state`).
+- `--meal_gate_policy SPEC` — default
+  `pick_from_home=require_food;pick_from_feeding=require_food+return:return_from_feeding`.
+  Tokens: `require_food`, `require_plate`, `return:<task label>`. Add e.g.
+  `feed_to_mouth=require_food` to gate feeding as well.
+- `--meal_gate_max_age 3.0` — reject a state snapshot older than this many
+  seconds (uses the server-side `served_at`, not the caller's clock); `0` disables.
+- `--meal_gate_min_stable 0` — require the state to be unchanged for at least
+  this long; `0` disables.
+- `--meal_gate_fail_open` / `--no_meal_gate` — allow on errors / disable the gate.
+
+If the startup checkpoint is gated and currently denied, the server loads a
+return checkpoint instead (the rule's `return:` label, else the first
+`return_*` binding) and prints why. The vision service must be publishing
+frames: a `served_at` older than `--meal_gate_max_age` is treated as "no fresh
+state" and blocks the switch.
+
 ## Protocol
 
 ```

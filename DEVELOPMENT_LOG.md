@@ -108,3 +108,47 @@
   4. 验证通过后提交，建议信息：`feat: add keyboard-switchable ACT inference server`。
 
 - **相关 Git 状态**：分支 `develop`；新增脚本与文档修改尚未提交。
+
+## 2026-12-02 — 键盘切换接入餐盘状态门控
+
+- **任务类型**：feat
+- **对应 Commit**：未提交
+
+- **任务**：按视觉状态限制 ACT 服务的手工模型切换：餐盘为空/无盘时禁止进入 `pick_from_home`、`pick_from_feeding`；后者同时自动回位。
+
+- **修改文件**：
+  - `examples/act_server/meal_gate.py`（新增）：查询视觉服务 `/state`，按 label 规则给出放行/拒绝/自动回位决策。
+  - `examples/act_server/lerobot_act_server_switch.py`：键盘处理前调用门控；新增 `--meal_gate_*` 参数；启动默认检查点若被拒则改载回位检查点。
+  - `examples/act_server/README.md`：新增 "Meal-state gate" 章节（规则、参数、输出示例）。
+  - `tests/test_meal_gate.py`（新增）：15 项纯逻辑测试。
+  - `TODO.md`：新增 T-007/T-008、F-004/F-005。
+
+- **原因**：操作员在餐盘为空或无盘时误按 `2`/`3` 会让机械臂执行抓取/喂食策略；需要按视觉状态阻断，并在 `pick_from_feeding` 被拒时自动回到安全姿态。
+
+- **方案**：
+  1. 门控走 HTTP 而非 ROS：服务在 GPU 容器内，无 rclpy；视觉服务已提供 `GET /state`，两个容器共享宿主网络。
+  2. 规则表用紧凑策略串表达：`label=require_food[+require_plate][+return:<label>];...`，默认
+     `pick_from_home=require_food;pick_from_feeding=require_food+return:return_from_feeding`。
+  3. 安全默认 fail-closed（视觉服务不可用时拒绝），可用 `--meal_gate_fail_open` 改为放行。
+  4. 新鲜度使用视觉服务新增的 `served_at`（服务端打点），而不是调用方传入的 `stamp`；状态超过 `--meal_gate_max_age` 视为无新鲜观测并拒绝。
+  5. 启动阶段若默认检查点被拒：优先按规则的 `return:`，否则取第一个 `return_*` 检查点；都没有时告警并保持原默认。
+
+- **测试方式与结果**：
+  - `tests/test_meal_gate.py`：15 项通过（策略解析、放行/拒绝、无盘/空盘文案、自动回位标签、服务不可用 fail-closed/fail-open、过期、未稳定、禁用、`served_at` 优先于 `stamp`、真实 HTTP 解析）。
+  - `py_compile` 两个脚本：通过。
+  - `--list_bindings`：6 个检查点仍正确解析为 `1 feed_to_mouth … 6 return_from_random`。
+  - 真实 HTTP 两态验证（临时起 v2 视觉服务）：
+    - 无新鲜帧/无盘：`pick_from_home` 拒绝（没有餐盘/状态过期），`pick_from_feeding` 拒绝且携带 `return_from_feeding`；
+    - 送入 6 帧有食物画面后：两个 label 均放行，`return_*` 不受门控。
+  - **未验证**：真实 ACT 权重加载 + 键盘 TTY 下的完整切换/回位动作（本机 venv 无 pytest，且 GPU 环境为容器内 conda 环境）；`ruff` 未运行（`.venv` 未安装）。
+
+- **遗留问题**：
+  - 门控只发生在"切换瞬间"，推理过程中食物被拿走不会自动停机（已记录 F-004）。
+  - 视觉服务必须持续有帧，否则 `served_at` 过期会一律拒绝；这是有意设计，需在现场说明。
+
+- **下一步计划**：
+  1. 在目标 GPU 环境用真实权重 + `docker exec -it` 验证按键 `2`/`3` 的拒绝与自动回位。
+  2. 视需要实现 F-004（推理中周期门控）。
+  3. 补一个 `test_client_protocol.py`（原 T-002），覆盖门控下的协议行为。
+
+- **相关 Git 状态**：分支 `develop`；新增 `meal_gate.py`、`tests/test_meal_gate.py`，修改切换脚本/README/TODO，均未提交。

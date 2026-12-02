@@ -13,6 +13,8 @@
 | T-004 | P1 | docs | 将 `examples/act_server/` 纳入示例索引/文档 | TODO | 说明检查点来源、相机名、控制频率和 ROS2 客户端兼容性 |
 | T-005 | P2 | test | 为 ACT 服务增加 CPU/GPU 双路径验证 | TODO | `--device cpu` 需覆盖 `device_processor` 覆盖逻辑 |
 | T-006 | P1 | test | 在目标 GPU 环境用真实权重验证键盘切换服务 | TODO | 本机仅用假引擎验证了切换/协议逻辑，未加载真实 ACT 权重 |
+| T-007 | P1 | feat | 键盘切换接入餐盘状态门控（pick_from_home / pick_from_feeding） | DONE | 见 `meal_gate.py`；单元测试 15 项 + 真实 HTTP 两态验证 |
+| T-008 | P1 | test | 在目标 GPU 环境验证门控 + 键盘切换的真实权重链路 | TODO | 本机未加载 ACT 权重，键盘 TTY 也未实测 |
 
 ## 二、待开发功能
 
@@ -21,6 +23,8 @@
 | F-001 | P1 | ACT 服务多阶段（`--stage_ckpts`）回归测试 | TODO | 覆盖 `stage` 选择、默认阶段和多模型常驻 |
 | F-002 | P2 | ACT 服务健康检查/指标输出 | TODO | 可复用 `ping`；评估是否需要延迟、QPS 统计 |
 | F-003 | P2 | 协议版本字段 | TODO | 当前 `hello` 无版本号；变更协议时需评估 ROS2 客户端兼容性 |
+| F-004 | P1 | 推理中动态门控：喂食过程中食物消失时自动切回 return 检查点 | TODO | 需在 `SwitchableEnginePool.infer` 或独立监控线程里按周期查 `/state`，避免抖动需配合 `min_stable` |
+| F-005 | P2 | 门控状态在终端/协议中可视化（当前门控结果、最近一次拒绝原因） | TODO | 便于现场排查"为什么按键没反应" |
 
 ## 三、已发现的 Bug / 问题
 
@@ -46,3 +50,4 @@
 | D-001 | 2026-12-01 | 初始化 `AGENTS.md` 管理规范、`DEVELOPMENT_LOG.md`、`TODO.md`，并增补 `README.md` 本地开发说明 |
 | D-002 | 2026-12-01 | `examples/act_server/` 已随 `4211ec151` 提交（原 T-001） |
 | D-003 | 2026-12-01 | 新增 `lerobot_act_server_switch.py`：6 个 `last` 权重、数字键 1-6 切换、懒加载 LRU 缓存；切换/缓存/按键/socket 协议已用假引擎测试通过 |
+| D-004 | 2026-12-02 | 键盘切换接入餐盘状态门控（`meal_gate.py`）：`pick_from_home` / `pick_from_feeding` 在空盘/无盘时拒绝，后者自动回位；15 项单测 + 真实 HTTP 两态验证通过 |

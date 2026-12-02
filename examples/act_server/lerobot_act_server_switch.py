@@ -70,6 +70,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from lerobot_act_server import ACTEngine, recv_msg, send_msg  # noqa: E402
+from meal_gate import DEFAULT_POLICY, DEFAULT_URL, MealGate, describe  # noqa: E402
 
 DEFAULT_CKPT_ROOT = SCRIPT_DIR.parents[1] / "outputs" / "20261129" / "part"
 KEY_ALPHABET = "123456789abcdefghijklmnopqrstuvwxyz"
@@ -139,6 +140,20 @@ def _resolve_binding_path(value: str, root: Path) -> Path:
         if (candidate / "config.json").is_file():
             return candidate.resolve()
     raise FileNotFoundError(f"binding {value!r} is neither a task directory nor a pretrained_model directory")
+
+
+def find_binding_by_label(bindings: list[Binding], label: str) -> Binding | None:
+    for binding in bindings:
+        if binding.label == label:
+            return binding
+    return None
+
+
+def first_return_binding(bindings: list[Binding]) -> Binding | None:
+    for binding in bindings:
+        if binding.label.startswith("return_"):
+            return binding
+    return None
 
 
 def parse_bindings(spec: str, root: Path) -> list[Binding]:
@@ -404,9 +419,15 @@ def print_status(pool: SwitchableEnginePool) -> None:
 class KeyboardController:
     """Reads single key presses from the server terminal and switches models."""
 
-    def __init__(self, pool: SwitchableEnginePool, server: "SwitchableServer"):
+    def __init__(
+        self,
+        pool: SwitchableEnginePool,
+        server: "SwitchableServer",
+        gate: MealGate,
+    ):
         self._pool = pool
         self._server = server
+        self._gate = gate
         self._closed = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -466,12 +487,43 @@ class KeyboardController:
             self._server.stop()
             return
         if key in self._pool.bindings:
+            binding = self._pool.bindings[key]
+            decision = self._gate.check(binding.label)
+            if not decision.allowed:
+                print(
+                    f"[gate] {decision.reason}（{describe(decision.snapshot)}）",
+                    flush=True,
+                )
+                if decision.auto_return:
+                    self._switch_to_label(decision.auto_return, reason="自动回位")
+                return
+            if self._gate.is_gated(binding.label):
+                print(
+                    f"[gate] 允许切换到 {binding.label}：{decision.reason}"
+                    f"（{describe(decision.snapshot)}）",
+                    flush=True,
+                )
             try:
                 self._pool.switch(key)
             except Exception as exc:
                 print(f"[switch] failed: {type(exc).__name__}: {exc}", flush=True)
             return
         print(f"[keyboard] unknown key {key!r}; press ? for the menu", flush=True)
+
+    def _switch_to_label(self, label: str, *, reason: str) -> bool:
+        """Switch to the checkpoint whose task label matches ``label``."""
+        for binding in self._pool.binding_order:
+            if binding.label != label:
+                continue
+            print(f"[gate] {reason}：切换到 [{binding.key}] {binding.label}", flush=True)
+            try:
+                self._pool.switch(binding.key)
+                return True
+            except Exception as exc:  # noqa: BLE001 - never kill the keyboard thread
+                print(f"[gate] {reason}失败：{type(exc).__name__}: {exc}", flush=True)
+                return False
+        print(f"[gate] {reason}失败：找不到检查点 {label!r}", flush=True)
+        return False
 
 
 # ────────────────────────── socket server ──────────────────────────
@@ -661,9 +713,37 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="print the resolved key-to-checkpoint mapping and exit",
     )
+    gate = parser.add_argument_group(
+        "meal-state gate",
+        "refuse feeding-related switches when the vision service reports an empty/missing plate",
+    )
+    gate.add_argument(
+        "--meal_gate_url",
+        default=DEFAULT_URL,
+        help="vision service state endpoint (default: %(default)s)",
+    )
+    gate.add_argument(
+        "--meal_gate_policy",
+        default=DEFAULT_POLICY,
+        help="gated switches: label=require_food[+require_plate][+return:<label>];... "
+        "(default: %(default)s)",
+    )
+    gate.add_argument("--meal_gate_timeout", type=float, default=0.8,
+                      help="HTTP timeout for the state query in seconds")
+    gate.add_argument("--meal_gate_max_age", type=float, default=3.0,
+                      help="reject a state snapshot older than this many seconds (0 disables)")
+    gate.add_argument("--meal_gate_min_stable", type=float, default=0.0,
+                      help="require the state to be unchanged for at least this long (0 disables)")
+    gate.add_argument("--meal_gate_fail_open", action="store_true",
+                      help="allow the switch when the vision service is unreachable (default: refuse)")
+    gate.add_argument("--no_meal_gate", action="store_true", help="disable the gate entirely")
     args = parser.parse_args(argv)
     if args.cache_size < 0:
         parser.error("--cache_size must be >= 0")
+    if args.meal_gate_timeout <= 0:
+        parser.error("--meal_gate_timeout must be > 0")
+    if args.meal_gate_max_age < 0 or args.meal_gate_min_stable < 0:
+        parser.error("--meal_gate_max_age / --meal_gate_min_stable must be >= 0")
     return args
 
 
@@ -681,6 +761,44 @@ def main(argv: list[str] | None = None) -> None:
     default_key = (args.default_key or bindings[0].key).lower()
     if default_key not in {binding.key for binding in bindings}:
         raise SystemExit(f"--default_key {default_key!r} is not one of {[b.key for b in bindings]}")
+
+    gate = MealGate(
+        url=args.meal_gate_url,
+        policy=args.meal_gate_policy,
+        timeout=args.meal_gate_timeout,
+        max_age_s=args.meal_gate_max_age,
+        min_stable_s=args.meal_gate_min_stable,
+        fail_open=args.meal_gate_fail_open,
+        enabled=not args.no_meal_gate,
+    )
+    if gate.enabled:
+        print(
+            f"[gate] enabled url={args.meal_gate_url} policy={args.meal_gate_policy}",
+            flush=True,
+        )
+        startup_binding = {binding.key: binding for binding in bindings}[default_key]
+        startup_decision = gate.check(startup_binding.label)
+        if not startup_decision.allowed:
+            print(
+                f"[gate] 启动检查：{startup_decision.reason}"
+                f"（{describe(startup_decision.snapshot)}）",
+                flush=True,
+            )
+            redirect = None
+            if startup_decision.auto_return:
+                redirect = find_binding_by_label(bindings, startup_decision.auto_return)
+            if redirect is None:
+                redirect = first_return_binding(bindings)
+            if redirect is not None:
+                print(f"[gate] 改为加载回位检查点 [{redirect.key}] {redirect.label}", flush=True)
+                default_key = redirect.key
+            else:
+                print(
+                    "[gate] 没有可用的回位检查点；仍按请求加载，请人工确认后再切换",
+                    flush=True,
+                )
+    else:
+        print("[gate] disabled (--no_meal_gate)", flush=True)
 
     if args.torch_threads > 0:
         import torch
@@ -708,7 +826,7 @@ def main(argv: list[str] | None = None) -> None:
     signal.signal(signal.SIGINT, _handle_signal)
     signal.signal(signal.SIGTERM, _handle_signal)
 
-    keyboard = KeyboardController(pool, server)
+    keyboard = KeyboardController(pool, server, gate)
     keyboard.start()
     try:
         server.serve()
