@@ -76,7 +76,9 @@ Keyboard input requires a TTY, so run the container with `-it` (or
 
 - `--bindings "1=feed_to_mouth,2=pick_from_home"` — explicit `key=task` or
   `key=/path/to/pretrained_model` mapping instead of auto-discovery.
-- `--default_key 3` — checkpoint loaded at startup (default: first binding).
+- `--default_key pick_from_home` — checkpoint loaded at startup; accepts a key
+  or a task label (default: `pick_from_home`, which is key `3`; falls back to
+  the first binding if that task is absent).
 - `--cache_size 3` — keep the 3 most recently used models resident (LRU);
   `0` keeps every loaded model. While a new model loads, the old one keeps
   serving, so peak usage is roughly cache size + 1.
@@ -88,6 +90,27 @@ checkpoint answers every request and is reported back in the response's
 `stage` field. All switchable checkpoints must share the same camera, state,
 action and chunk-size contract; a mismatch is rejected and the active model is
 kept.
+
+## Terminal request logging
+
+At 30 Hz a line per `request_chunk` buries stage transitions and gate
+decisions. The default (`--request_log summary`) keeps event lines visible and
+prints one aggregate line every 3 seconds instead:
+
+```text
+[stage] pick_from_home -> feed_to_mouth (req=7217, infer=8.4ms)
+[slow] req=7301 stage=feed_to_mouth infer=95.2ms
+[metrics] stage=feed_to_mouth n=90 rate=29.9/s p50=8.1ms p95=12.0ms last=7.3ms slow=0
+```
+
+- `--request_log summary` — default; stage changes, slow requests and a
+  periodic `[metrics]` line only.
+- `--request_log all` — restore the old per-request `[server] req=...` line.
+- `--request_log off` — no request metrics; stage changes are still printed.
+- `--request_log_interval 3.0` — seconds between `[metrics]` lines.
+- `--slow_request_ms 90` — latency above which a `[slow]` line is printed.
+
+Gate, switch, load and error lines are always printed regardless of the mode.
 
 ## Meal-state gate (vision-based switch limits)
 
@@ -129,6 +152,105 @@ return checkpoint instead (the rule's `return:` label, else the first
 `return_*` binding) and prints why. The vision service must be publishing
 frames: a `served_at` older than `--meal_gate_max_age` is treated as "no fresh
 state" and blocks the switch.
+
+## Gripper-stage gate (stage completion)
+
+`meal_gate.py` also turns the incoming `request_chunk.qpos[6]` (gripper width,
+metres) into a stage-completion guard. This is independent of the vision gate:
+
+| Layer | Question | Source | Default |
+| --- | --- | --- | --- |
+| Task admission | may this task start? | vision `GET /state` | `pick_from_home` / `pick_from_feeding` require food |
+| Stage completion | is the current stage finished? | `qpos[6]` | `pick_*` need closed; `feed_to_mouth` needs open |
+| Entry precondition | is the gripper in the right state to enter? | `qpos[6]` | `pick_from_home` closed; `pick_from_feeding` open; `feed_to_mouth` closed |
+| Forbidden transition | is this specific stage change legal? | stage labels | none (implemented, disabled by default) |
+| Escape / reset | can the operator always retreat? | keyboard | `return_from_random` |
+
+Entry rules encode the expected entry state for each policy:
+
+- `pick_from_home` starts from the closed state left by a return.
+- `pick_from_feeding` must start from an open gripper (normally right after
+  `feed_to_mouth`, or after the operator opens it for another bite). A return
+  that leaves the gripper closed will refuse `pick_from_feeding` until the
+  gripper is opened; use `--gripper_entry` or an escape label if you need to
+  allow that path.
+- `feed_to_mouth` must start closed (holding food).
+
+The forbidden-transition layer is implemented but **disabled by default** while
+the entry rules are being validated. Enable it explicitly with
+`--forbid_transitions "pick_from_home->pick_from_feeding"` when you also want a
+source-level rule independent of gripper state.
+
+Before switching to another checkpoint, the current stage must reach its
+terminal gripper state; otherwise the key press is refused and the active
+checkpoint is kept. `return_from_random` bypasses all gates, switches
+immediately, and resets the gripper gate / stage timer (the ROS client resets
+its action buffer when the reported stage changes).
+
+Defaults (from `20261129` data: closed 0.0178–0.0223 m, open 0.0274–0.0461 m):
+
+```text
+completion: pick_from_home=closed;pick_from_feeding=closed;feed_to_mouth=open
+entry:      pick_from_home=closed;pick_from_feeding=open;feed_to_mouth=closed
+forbidden:  (none)
+closed_max=0.024  open_min=0.0265  hold=0.15s  arm=0.05s  stale=0.5s
+```
+
+Entry checks need fresh `qpos[6]`; when no fresh sample exists (for example at
+startup before the client connects), the entry check is skipped and the stage
+completion gate still applies afterwards.
+
+`feed_to_mouth` deliberately has **no** meal rule: after a successful pick the
+plate may be empty while the food is already in the gripper, so re-checking
+`food_remaining` there would wrongly force a return.
+
+Useful options:
+
+- `--gripper_completion SPEC` — `label=closed|open;...`; stages not listed
+  (e.g. every `return_*`) are always considered complete.
+- `--gripper_entry SPEC` — `label=open|closed;...`; required gripper state
+  before entering a stage. Default:
+  `pick_from_home=closed;pick_from_feeding=open;feed_to_mouth=closed`.
+  Pass an empty string to disable entry checks.
+- `--forbid_transitions SPEC` — comma-separated `source->target` transitions
+  that are always refused. Default: none (disabled). Example:
+  `pick_from_home->pick_from_feeding`.
+- `--gripper_escape LABELS` — comma-separated always-allowed labels (default
+  `return_from_random`).
+- `--gripper_closed_max` / `--gripper_open_min` — thresholds in metres.
+- `--gripper_arm_open_min` / `--gripper_arm_closed_max` — the looser widths used
+  only to arm a stage (e.g. a pick episode whose gripper only reached 0.0263 m).
+- `--gripper_hold_s` / `--gripper_arm_s` / `--gripper_stable_window_s` /
+  `--gripper_stable_delta` / `--gripper_stale_s` — time-based debounce.
+- `--gripper_stage_timeout_s` — after this long without completion the refusal
+  message suggests the escape label (it does not auto-switch).
+- `--no_gripper_gate` — disable only the gripper layer; meal admission stays.
+
+### Validating entry rules alone
+
+With the default empty `--forbid_transitions`, only the entry rules (plus stage
+completion and meal admission) gate switches. Use fresh `qpos[6]` samples and
+check that the refusal reason says `入口要求`:
+
+| Current stage | Gripper at switch | Target | Expected |
+| --- | --- | --- | --- |
+| `pick_from_home` completed | closed stable | `pick_from_feeding` | denied: entry requires `open` |
+| `return_from_feeding` | closed stable | `pick_from_feeding` | denied: entry requires `open` |
+| `return_from_feeding` | open stable | `pick_from_feeding` | allowed |
+| `pick_from_home` completed | closed stable | `feed_to_mouth` | allowed (entry `closed`) |
+| any | open stable | `feed_to_mouth` | denied: entry requires `closed` |
+| `return_*` | closed stable | `pick_from_home` | allowed (entry `closed`) |
+| any | any | `return_from_random` | allowed (escape) |
+
+`tests/test_gripper_gate.py` covers these cases, including
+`test_entry_alone_blocks_pick_home_to_pick_feeding` and
+`test_entry_blocks_pick_from_feeding_from_return_with_closed_gripper`.
+
+Re-enable the source-level rule after validation:
+
+```bash
+--forbid_transitions "pick_from_home->pick_from_feeding"
+```
 
 ## Protocol
 

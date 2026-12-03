@@ -152,3 +152,135 @@
   3. 补一个 `test_client_protocol.py`（原 T-002），覆盖门控下的协议行为。
 
 - **相关 Git 状态**：分支 `develop`；新增 `meal_gate.py`、`tests/test_meal_gate.py`，修改切换脚本/README/TODO，均未提交。
+
+---
+
+## 2026-12-02 — 默认启动权重改为 pick_from_home
+
+- **任务类型**：fix
+- **对应 Commit**：未提交
+
+- **修改文件**：
+  - `examples/act_server/lerobot_act_server_switch.py` — 新增 `DEFAULT_START_LABEL = "pick_from_home"` 和 `resolve_default_key()`；默认启动按任务标签选择 `pick_from_home`（当前对应 key `3`），不再使用排序后的第一个 binding；`--default_key` 同时接受 key 或 task label。
+  - `examples/act_server/README.md` — 更新 `--default_key` 说明。
+
+- **修改原因**：
+  - bindings 按任务文件夹名字典序分配，`feed_to_mouth` 排在第一位，原来的 `bindings[0].key` 让服务默认加载喂食权重；实际应从归位位置开始，默认加载 `pick_from_home`。
+
+- **技术方案**：
+  - 默认值按 label 解析，而不是硬编码 `"3"`，这样任务排序或自定义 `--bindings` 变化时仍然稳定。
+  - 没有 `pick_from_home` 时回退到第一个 binding；`--default_key 3` 和 `--default_key pick_from_home` 都可用。
+  - 启动时 `MealGate` / `GripperGate` 仍会检查默认 checkpoint；无食物或夹爪条件不满足时按现有逻辑改载回位检查点。
+
+- **测试方式与结果**：
+  - `--list_bindings`：仍为 `1 feed_to_mouth … 3 pick_from_home … 6 return_from_random`。
+  - 直接调用 `resolve_default_key()`：默认返回 `3`；`"1"` 返回 `1`；`"feed_to_mouth"` 返回 `1`；`"PICK_FROM_HOME"` 返回 `3`；非法值被拒绝；自定义 bindings 不含 `pick_from_home` 时回退第一个。
+  - `py_compile`：通过。
+  - `ruff check`：本次新增代码无报错；文件第 700 行有一条来自当前未提交夹爪门控 WIP 的 `SIM105`，未改动。
+  - **未验证**：真实 ACT 权重启动加载（本机未加载 198MB checkpoint）。
+
+- **遗留问题**：
+  - 工作区存在用户未提交的夹爪门控改动（`meal_gate.py`、`tests/test_gripper_gate.py` 等），本条只记录默认启动权重修改。
+
+- **下一步计划**：
+  1. 在目标 GPU 环境确认启动日志为 `default [3] pick_from_home`，且无食物时按门控回位。
+  2. 与夹爪门控改动一起验证后再提交。
+
+- **相关 Git 状态**：分支 `develop`；`lerobot_act_server_switch.py`、`README.md` 已修改，未提交。
+
+---
+
+## 2026-12-03 — 请求日志聚合，避免终端刷屏
+
+- **任务类型**：fix
+- **对应 Commit**：未提交
+
+- **修改文件**：
+  - `examples/act_server/lerobot_act_server_switch.py` — 新增 `RequestLogger`；`request_chunk` 不再默认逐请求打印，改为阶段切换事件 + 慢请求告警 + 周期 `[metrics]` 汇总；新增 `--request_log` / `--request_log_interval` / `--slow_request_ms`。
+  - `examples/act_server/README.md` — 新增 “Terminal request logging” 章节和输出示例。
+  - `TODO.md` / `DEVELOPMENT_LOG.md` — 记录本次修改。
+
+- **修改原因**：
+  - 30Hz 下每请求一行会持续刷屏，阶段切换、门控拒绝、权重加载等关键事件被掩盖，现场难以判断当前状态。
+
+- **技术方案**：
+  - `--request_log summary`（默认）：只打印 `[stage]` 阶段变化、`[slow]` 超阈值请求，以及每 `--request_log_interval` 秒一行的 `[metrics]`（n、rate、p50、p95、last）。默认间隔 3 秒、慢请求阈值 90ms。
+  - `--request_log all`：保留原来的每请求 `[server] req=...` 行，便于调试。
+  - `--request_log off`：不打印请求指标，但阶段变化仍打印。
+  - 阶段切换、门控、模型加载、错误日志不受该开关影响，始终打印。
+  - 指标使用最近 512 个延迟样本计算 p50/p95，按时间窗口汇总，避免按帧计算。
+
+- **测试方式与结果**：
+  - 捕获 stdout 验证三种模式：
+    - `summary`：出现 `[stage]`、`[slow]`、`[metrics]`，不出现每请求 `[server] req=`；
+    - `all`：保留 `[server] req=1 stage=... chunk=(100, 7) infer=...`；
+    - `off`：只有阶段变化，无请求/指标行。
+  - `py_compile`：通过。
+  - `ruff check`：本次新增代码无报错；文件第 788 行仍有未提交夹爪门控 WIP 的 `SIM105`，未改动。
+  - **未验证**：目标 GPU 环境真实 30Hz 请求下的输出效果。
+
+- **遗留问题**：
+  - 当前工作区仍有未提交的夹爪门控相关改动。
+  - `SIM105` 属于夹爪门控 WIP，未处理。
+
+- **下一步计划**：
+  1. 在目标环境确认默认 `summary` 模式下阶段切换可见、`[metrics]` 频率合适。
+  2. 默认间隔 3 秒、慢请求阈值 90ms；如仍太频繁，可调 `--request_log_interval`。
+  3. 与夹爪门控 WIP 一并验证后再提交。
+
+- **相关 Git 状态**：分支 `develop`；`lerobot_act_server_switch.py`、`README.md`、`TODO.md`、`DEVELOPMENT_LOG.md` 已修改，未提交。
+
+---
+
+## 2026-12-03 — 增加阶段入口前置条件，阻止非法入口
+
+- **任务类型**：fix
+- **对应 Commit**：未提交
+
+- **修改文件**：
+  - `examples/act_server/meal_gate.py` — 新增 `DEFAULT_ENTRY_POLICY`、`DEFAULT_FORBIDDEN_TRANSITIONS`、`parse_entry()`、`parse_forbidden()`、`TransitionGuard.entry` / `.forbidden`；`can_switch()` 增加入口检查和非法转移检查。
+  - `examples/act_server/lerobot_act_server_switch.py` — 新增 `--gripper_entry`、`--forbid_transitions`；启动日志打印 entry/forbid 规则；拒绝日志不再重复打印夹爪信息。
+  - `examples/act_server/README.md` — 更新门控层级表、默认值和入口/非法转移说明。
+  - `tests/test_gripper_gate.py` — 新增非法转移、return 后闭合进入 `pick_from_feeding`、open→feed 拒绝、默认 entry/forbidden 解析测试。
+  - `TODO.md` / `DEVELOPMENT_LOG.md` — 记录本次修改。
+
+- **修改原因**：
+  - 从 `pick_from_home` 的闭合完成态直接切到 `pick_from_feeding` 时，目标阶段的“先张开再闭合”武装条件可能永远无法满足，导致当前阶段永远未完成，所有非逃生切换被拒绝。
+  - 根因不是武装机制，而是允许了一个非法转移。现场 return 后夹爪停在闭合，因此 `pick_from_home` 入口设为 closed；`pick_from_feeding` 入口设为 open，只允许从张开状态继续喂，return 后闭合时需要先张开。
+
+- **技术方案**：
+  - 默认入口规则：`pick_from_home=closed;pick_from_feeding=open;feed_to_mouth=closed`。
+  - `pick_from_home` 从 return 后的闭合状态进入；`pick_from_feeding` 要求夹爪张开（通常来自 `feed_to_mouth` 完成，或操作员先张开“继续喂”）；`feed_to_mouth` 要求持物闭合。
+  - return 后夹爪闭合时，`pick_from_feeding` 会被入口条件拒绝；这是该配置的明确取舍，需要先张开或使用逃生/调整 `--gripper_entry`。
+  - 非法转移机制已实现但**默认关闭**（`DEFAULT_FORBIDDEN_TRANSITIONS = ""`），用于先单独验证入口规则；需要时用 `--forbid_transitions "pick_from_home->pick_from_feeding"` 启用。
+  - `can_switch(target)` 顺序：逃生 → 非法转移 → 当前阶段完成 → 目标入口 → MealGate 准入。
+  - 入口检查要求目标状态 `open_stable` / `closed_stable`；夹爪 qpos 过期或不新鲜时跳过入口检查（启动阶段没有 qpos，不能误拒）。
+  - `--gripper_entry ""` 可关闭入口检查；`--forbid_transitions ""` 可关闭非法转移检查；`return_from_random` 逃生仍绕过所有层。
+  - 拒绝日志改为只打印一次夹爪描述；只有 MealGate 拒绝且快照存在时才额外打印餐盘状态。
+
+- **测试方式与结果**：
+  - 运行 `tests/test_gripper_gate.py` 全部 25 项：25 passed，0 failed。
+  - 新增 7 项：
+    - 默认 forbidden 为空时，`pick_from_home` 闭合完成态 → `pick_from_feeding` **由入口规则单独拒绝**；
+    - 显式启用 forbidden 时，同一路径由非法转移规则拒绝；
+    - return 后夹爪闭合 → `pick_from_feeding` 因入口要求 open 被拒绝；
+    - return 后夹爪 open 稳定 → `pick_from_feeding` 允许；
+    - 夹爪 open 稳定 → `feed_to_mouth` 因入口要求 closed 被拒绝；
+    - 默认 entry 策略包含三个入口状态；
+    - 默认 forbidden 策略为空。
+  - `py_compile`：通过。
+  - `ruff check`：本次新增代码无报错；仍只有夹爪门控 WIP 的 `SIM105`。
+  - **未验证**：真实机械臂上的入口状态与策略起始姿态是否完全匹配。
+
+- **遗留问题**：
+  - 入口检查在没有新鲜 qpos 时会跳过；如果现场长期没有 qpos，仍可能进入不匹配阶段。
+  - 超时目前只提示，不会自动逃生。
+  - `return_*` 后夹爪闭合时无法直接进入 `pick_from_feeding`，需要先张开或调整入口策略。
+  - 合法转移图只实现了默认的一条禁止规则；后续可能需要按完整任务流程扩展。
+
+- **下一步计划**：
+  1. 在目标 GPU/真机环境验证 `pick_from_home` 闭合后按 `2` 会被“非法转移”拒绝。
+  2. 验证 `return_*` 后夹爪张开时能正常进入 `pick_from_feeding`；确认“return 后闭合继续喂”是否需要额外的张开步骤。
+  3. 视需要扩展 `--forbid_transitions` 或实现完整合法转移表与超时自动逃生。
+
+- **相关 Git 状态**：分支 `develop`；`meal_gate.py`、`lerobot_act_server_switch.py`、`README.md`、`tests/test_gripper_gate.py`、`TODO.md`、`DEVELOPMENT_LOG.md` 有未提交修改。

@@ -51,3 +51,6 @@
 | D-002 | 2026-12-01 | `examples/act_server/` 已随 `4211ec151` 提交（原 T-001） |
 | D-003 | 2026-12-01 | 新增 `lerobot_act_server_switch.py`：6 个 `last` 权重、数字键 1-6 切换、懒加载 LRU 缓存；切换/缓存/按键/socket 协议已用假引擎测试通过 |
 | D-004 | 2026-12-02 | 键盘切换接入餐盘状态门控（`meal_gate.py`）：`pick_from_home` / `pick_from_feeding` 在空盘/无盘时拒绝，后者自动回位；15 项单测 + 真实 HTTP 两态验证通过 |
+| D-005 | 2026-12-02 | 默认启动权重从 `feed_to_mouth`（key 1）改为 `pick_from_home`（key 3）；`--default_key` 支持 key 或 task label |
+| D-006 | 2026-12-03 | ACT 服务请求日志改为阶段事件 + 周期 `[metrics]` 汇总 + 慢请求告警，新增 `--request_log summary/all/off`，避免 30Hz 刷屏 |
+| D-007 | 2026-12-03 | 新增入口条件：`pick_from_home=closed`、`pick_from_feeding=open`、`feed_to_mouth=closed`；非法转移机制已实现但默认关闭，便于单独验证入口规则；25 项门控测试通过 |
