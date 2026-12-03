@@ -53,7 +53,7 @@ import sys
 import threading
 import time
 import traceback
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -70,9 +70,26 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from lerobot_act_server import ACTEngine, recv_msg, send_msg  # noqa: E402
-from meal_gate import DEFAULT_POLICY, DEFAULT_URL, MealGate, describe  # noqa: E402
+from meal_gate import (  # noqa: E402
+    DEFAULT_ENTRY_POLICY,
+    DEFAULT_ESCAPE_LABELS,
+    DEFAULT_FORBIDDEN_TRANSITIONS,
+    DEFAULT_GRIPPER_POLICY,
+    DEFAULT_POLICY,
+    DEFAULT_URL,
+    GripperGate,
+    MealGate,
+    TransitionGuard,
+    describe,
+    describe_gripper,
+    parse_completion,
+    parse_entry,
+    parse_escape,
+    parse_forbidden,
+)
 
 DEFAULT_CKPT_ROOT = SCRIPT_DIR.parents[1] / "outputs" / "20261129" / "part"
+DEFAULT_START_LABEL = "pick_from_home"
 KEY_ALPHABET = "123456789abcdefghijklmnopqrstuvwxyz"
 RESERVED_KEYS = {"?", "l", "q"}
 
@@ -154,6 +171,27 @@ def first_return_binding(bindings: list[Binding]) -> Binding | None:
         if binding.label.startswith("return_"):
             return binding
     return None
+
+
+def resolve_default_key(bindings: list[Binding], requested: str = "") -> str:
+    """Resolve the startup checkpoint by key or task label.
+
+    Defaults to ``pick_from_home`` (the robot starts from its home pose), and
+    falls back to the first binding when that task is absent from a custom
+    ``--bindings`` mapping.
+    """
+    if requested:
+        requested = requested.strip().lower()
+        for binding in bindings:
+            if requested == binding.key or requested == binding.label.lower():
+                return binding.key
+        raise SystemExit(
+            f"--default_key {requested!r} is neither a key {[b.key for b in bindings]} "
+            f"nor a task label {[b.label for b in bindings]}"
+        )
+
+    preferred = find_binding_by_label(bindings, DEFAULT_START_LABEL)
+    return preferred.key if preferred is not None else bindings[0].key
 
 
 def parse_bindings(spec: str, root: Path) -> list[Binding]:
@@ -424,10 +462,12 @@ class KeyboardController:
         pool: SwitchableEnginePool,
         server: "SwitchableServer",
         gate: MealGate,
+        guard: TransitionGuard,
     ):
         self._pool = pool
         self._server = server
         self._gate = gate
+        self._guard = guard
         self._closed = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -488,23 +528,42 @@ class KeyboardController:
             return
         if key in self._pool.bindings:
             binding = self._pool.bindings[key]
-            decision = self._gate.check(binding.label)
+            if binding.key == self._pool.active_key:
+                print_status(self._pool)
+                return
+
+            decision = self._guard.can_switch(binding.label, time.monotonic())
             if not decision.allowed:
                 print(
-                    f"[gate] {decision.reason}（{describe(decision.snapshot)}）",
+                    f"[gate] 拒绝切换到 {binding.label}：{decision.reason}",
                     flush=True,
                 )
+                if decision.meal is not None:
+                    print(f"[gate]   餐盘：{describe(decision.meal)}", flush=True)
+                if decision.gripper is not None and "width=" not in decision.reason:
+                    print(
+                        f"[gate]   夹爪：{describe_gripper(decision.gripper)}",
+                        flush=True,
+                    )
                 if decision.auto_return:
                     self._switch_to_label(decision.auto_return, reason="自动回位")
                 return
-            if self._gate.is_gated(binding.label):
+
+            if decision.reset:
+                self._guard.reset()
                 print(
-                    f"[gate] 允许切换到 {binding.label}：{decision.reason}"
-                    f"（{describe(decision.snapshot)}）",
+                    "[gate] 复位：夹爪门控与阶段计时已清空；"
+                    "客户端会在 stage 变化时重置动作缓冲",
                     flush=True,
                 )
+            print(
+                f"[gate] 允许切换到 {binding.label}（{decision.reason}；"
+                f"{describe_gripper(decision.gripper)}）",
+                flush=True,
+            )
             try:
                 self._pool.switch(key)
+                self._guard.note_stage(binding.label, time.monotonic())
             except Exception as exc:
                 print(f"[switch] failed: {type(exc).__name__}: {exc}", flush=True)
             return
@@ -518,6 +577,7 @@ class KeyboardController:
             print(f"[gate] {reason}：切换到 [{binding.key}] {binding.label}", flush=True)
             try:
                 self._pool.switch(binding.key)
+                self._guard.note_stage(binding.label, time.monotonic())
                 return True
             except Exception as exc:  # noqa: BLE001 - never kill the keyboard thread
                 print(f"[gate] {reason}失败：{type(exc).__name__}: {exc}", flush=True)
@@ -526,15 +586,109 @@ class KeyboardController:
         return False
 
 
+# ────────────────────────── request logging ──────────────────────────
+
+
+class RequestLogger:
+    """Keep per-request logs from burying stage/gate events.
+
+    ``summary`` (default) prints stage transitions, slow requests and one
+    aggregate line per interval. ``all`` keeps the old per-request line.
+    ``off`` suppresses request-level output but still prints stage changes.
+    """
+
+    def __init__(self, mode: str = "summary", interval_s: float = 3.0, slow_ms: float = 90.0):
+        if mode not in {"summary", "all", "off"}:
+            raise ValueError(f"unknown request log mode: {mode!r}")
+        self.mode = mode
+        self.interval_s = max(0.0, float(interval_s))
+        self.slow_ms = max(0.0, float(slow_ms))
+        self._lock = threading.Lock()
+        self._last_stage: str | None = None
+        self._last_ms = 0.0
+        self._count = 0
+        self._slow = 0
+        self._latencies: deque[float] = deque(maxlen=512)
+        self._interval_start = time.monotonic()
+
+    @staticmethod
+    def _percentile(samples: list[float], q: float) -> float:
+        if not samples:
+            return 0.0
+        index = min(len(samples) - 1, max(0, int(round(q * (len(samples) - 1)))))
+        return samples[index]
+
+    def _emit_summary(self, elapsed: float) -> None:
+        samples = sorted(self._latencies)
+        p50 = self._percentile(samples, 0.50)
+        p95 = self._percentile(samples, 0.95)
+        rate = self._count / elapsed if elapsed > 0 else 0.0
+        print(
+            f"[metrics] stage={self._last_stage} n={self._count} rate={rate:.1f}/s "
+            f"p50={p50:.1f}ms p95={p95:.1f}ms last={self._last_ms:.1f}ms "
+            f"slow={self._slow}",
+            flush=True,
+        )
+        self._count = 0
+        self._slow = 0
+        self._latencies.clear()
+        self._interval_start = time.monotonic()
+
+    def record(self, req_id: int, stage: str, infer_ms: float, chunk_shape: Any) -> None:
+        now = time.monotonic()
+        with self._lock:
+            if self._last_stage is not None and stage != self._last_stage:
+                print(
+                    f"[stage] {self._last_stage} -> {stage} "
+                    f"(req={req_id}, infer={infer_ms:.1f}ms)",
+                    flush=True,
+                )
+            self._last_stage = stage
+
+            if self.mode == "off":
+                return
+            if self.mode == "all":
+                print(
+                    f"[server] req={req_id} stage={stage} chunk={tuple(chunk_shape)} "
+                    f"infer={infer_ms:.1f}ms",
+                    flush=True,
+                )
+                return
+
+            self._count += 1
+            self._last_ms = infer_ms
+            self._latencies.append(infer_ms)
+            if infer_ms >= self.slow_ms:
+                self._slow += 1
+                print(
+                    f"[slow] req={req_id} stage={stage} infer={infer_ms:.1f}ms",
+                    flush=True,
+                )
+            elapsed = now - self._interval_start
+            if elapsed >= self.interval_s:
+                self._emit_summary(elapsed)
+
+
 # ────────────────────────── socket server ──────────────────────────
 
 
 class SwitchableServer:
     """TCP/Unix socket server that reuses the existing ACT wire protocol."""
 
-    def __init__(self, pool: SwitchableEnginePool, args: argparse.Namespace):
+    def __init__(
+        self,
+        pool: SwitchableEnginePool,
+        args: argparse.Namespace,
+        gripper_gate: GripperGate | None = None,
+    ):
         self._pool = pool
         self._args = args
+        self._gripper_gate = gripper_gate
+        self._request_logger = RequestLogger(
+            mode=getattr(args, "request_log", "summary"),
+            interval_s=getattr(args, "request_log_interval", 3.0),
+            slow_ms=getattr(args, "slow_request_ms", 90.0),
+        )
         self._stop = threading.Event()
         self._sock_lock = threading.Lock()
         self._srv: socket.socket | None = None
@@ -637,6 +791,14 @@ class SwitchableServer:
                 send_msg(conn, {"type": "pong", "time": time.time()})
             elif req_type == "request_chunk":
                 req_id = req.get("request_id", -1)
+                # 夹爪宽度来自训练时同一个 qpos[6]；每来一帧观测就喂给
+                # GripperGate，键盘线程切换时直接读它的稳定状态。
+                qpos = req.get("qpos") or []
+                if self._gripper_gate is not None and len(qpos) >= 7:
+                    try:
+                        self._gripper_gate.update(float(qpos[6]), time.monotonic())
+                    except (TypeError, ValueError):
+                        pass
                 try:
                     actions, infer_ms, used_stage = self._pool.infer(req)
                     send_msg(
@@ -650,11 +812,7 @@ class SwitchableServer:
                             "timestamp": time.time(),
                         },
                     )
-                    print(
-                        f"[server] req={req_id} stage={used_stage} "
-                        f"chunk={actions.shape} infer={infer_ms:.1f}ms",
-                        flush=True,
-                    )
+                    self._request_logger.record(req_id, used_stage, infer_ms, actions.shape)
                 except Exception as exc:  # return an error instead of dropping the client
                     traceback.print_exc()
                     send_msg(
@@ -689,7 +847,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="",
         help="explicit key=task_or_path[,key=...] mapping; default: one key per task's 'last'",
     )
-    parser.add_argument("--default_key", default="", help="checkpoint key selected at startup")
+    parser.add_argument(
+        "--default_key",
+        default="",
+        help=(
+            "checkpoint key or task label selected at startup "
+            f"(default: {DEFAULT_START_LABEL} if present, else first binding)"
+        ),
+    )
     parser.add_argument(
         "--camera_names",
         nargs="+",
@@ -712,6 +877,28 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--list_bindings",
         action="store_true",
         help="print the resolved key-to-checkpoint mapping and exit",
+    )
+    logging = parser.add_argument_group(
+        "request logging",
+        "keep stage/gate events visible instead of printing every request_chunk",
+    )
+    logging.add_argument(
+        "--request_log",
+        choices=("summary", "all", "off"),
+        default="summary",
+        help="summary: one aggregate line per interval; all: every request; off: events only",
+    )
+    logging.add_argument(
+        "--request_log_interval",
+        type=float,
+        default=3.0,
+        help="seconds between [metrics] summary lines (default: %(default)s)",
+    )
+    logging.add_argument(
+        "--slow_request_ms",
+        type=float,
+        default=90.0,
+        help="log a [slow] line when a request exceeds this latency (default: %(default)s)",
     )
     gate = parser.add_argument_group(
         "meal-state gate",
@@ -737,13 +924,72 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     gate.add_argument("--meal_gate_fail_open", action="store_true",
                       help="allow the switch when the vision service is unreachable (default: refuse)")
     gate.add_argument("--no_meal_gate", action="store_true", help="disable the gate entirely")
+
+    gripper = parser.add_argument_group(
+        "gripper-stage gate",
+        "block forward switching until the current stage's gripper state is reached",
+    )
+    gripper.add_argument("--gripper_closed_max", type=float, default=0.024,
+                         help="width (m) at or below which the gripper is CLOSED")
+    gripper.add_argument("--gripper_open_min", type=float, default=0.0265,
+                         help="width (m) at or above which the gripper is OPEN")
+    gripper.add_argument("--gripper_arm_open_min", type=float, default=0.025,
+                         help="width (m) that counts as 'has opened' when arming pick stages")
+    gripper.add_argument("--gripper_arm_closed_max", type=float, default=0.024,
+                         help="width (m) that counts as 'has closed' when arming feed stages")
+    gripper.add_argument("--gripper_hold_s", type=float, default=0.15,
+                         help="terminal state must hold this long before completion")
+    gripper.add_argument("--gripper_arm_s", type=float, default=0.05,
+                         help="opposite state must be seen this long before completion is armed")
+    gripper.add_argument("--gripper_stable_window_s", type=float, default=0.10,
+                         help="window used by the stability check")
+    gripper.add_argument("--gripper_stable_delta", type=float, default=0.0006,
+                         help="max width variation inside the stability window (m)")
+    gripper.add_argument("--gripper_stale_s", type=float, default=0.5,
+                         help="qpos samples older than this are treated as UNKNOWN")
+    gripper.add_argument("--gripper_stage_timeout_s", type=float, default=8.0,
+                         help="log a timeout hint after a stage stays incomplete this long")
+    gripper.add_argument("--gripper_completion", default=DEFAULT_GRIPPER_POLICY,
+                         help="label=closed|open;... (default: %(default)s)")
+    gripper.add_argument("--gripper_entry", default=DEFAULT_ENTRY_POLICY,
+                         help="target entry precondition: label=open|closed;... (default: %(default)s)")
+    gripper.add_argument("--forbid_transitions", default=DEFAULT_FORBIDDEN_TRANSITIONS,
+                         help="source->target transitions to refuse, comma-separated "
+                              "(default: none; e.g. pick_from_home->pick_from_feeding)")
+    gripper.add_argument("--gripper_escape", default=DEFAULT_ESCAPE_LABELS,
+                         help="comma-separated labels that may be entered at any time and reset")
+    gripper.add_argument("--no_gripper_gate", action="store_true",
+                         help="disable the gripper-stage gate entirely")
     args = parser.parse_args(argv)
     if args.cache_size < 0:
         parser.error("--cache_size must be >= 0")
+    if args.request_log_interval <= 0:
+        parser.error("--request_log_interval must be > 0")
+    if args.slow_request_ms < 0:
+        parser.error("--slow_request_ms must be >= 0")
     if args.meal_gate_timeout <= 0:
         parser.error("--meal_gate_timeout must be > 0")
     if args.meal_gate_max_age < 0 or args.meal_gate_min_stable < 0:
         parser.error("--meal_gate_max_age / --meal_gate_min_stable must be >= 0")
+    if args.gripper_closed_max >= args.gripper_open_min:
+        parser.error("--gripper_closed_max must be < --gripper_open_min")
+    if not (args.gripper_closed_max <= args.gripper_arm_closed_max <= args.gripper_open_min):
+        parser.error("--gripper_arm_closed_max must be between closed_max and open_min")
+    if not (args.gripper_closed_max <= args.gripper_arm_open_min <= args.gripper_open_min):
+        parser.error("--gripper_arm_open_min must be between closed_max and open_min")
+    if args.gripper_stage_timeout_s <= 0:
+        parser.error("--gripper_stage_timeout_s must be > 0")
+    for name in ("gripper_hold_s", "gripper_arm_s", "gripper_stable_window_s",
+                 "gripper_stable_delta", "gripper_stale_s"):
+        if getattr(args, name) < 0:
+            parser.error(f"--{name} must be >= 0")
+    try:
+        parse_completion(args.gripper_completion)
+        parse_entry(args.gripper_entry)
+        parse_forbidden(args.forbid_transitions)
+        parse_escape(args.gripper_escape)
+    except ValueError as exc:
+        parser.error(str(exc))
     return args
 
 
@@ -758,9 +1004,7 @@ def main(argv: list[str] | None = None) -> None:
             print(f"{binding.key}  {binding.label}  step={binding.step}  {binding.ckpt}")
         return
 
-    default_key = (args.default_key or bindings[0].key).lower()
-    if default_key not in {binding.key for binding in bindings}:
-        raise SystemExit(f"--default_key {default_key!r} is not one of {[b.key for b in bindings]}")
+    default_key = resolve_default_key(bindings, args.default_key)
 
     gate = MealGate(
         url=args.meal_gate_url,
@@ -771,17 +1015,54 @@ def main(argv: list[str] | None = None) -> None:
         fail_open=args.meal_gate_fail_open,
         enabled=not args.no_meal_gate,
     )
+    gripper_gate = GripperGate(
+        closed_max=args.gripper_closed_max,
+        open_min=args.gripper_open_min,
+        arm_open_min=args.gripper_arm_open_min,
+        arm_closed_max=args.gripper_arm_closed_max,
+        hold_s=args.gripper_hold_s,
+        arm_s=args.gripper_arm_s,
+        stable_window_s=args.gripper_stable_window_s,
+        stable_delta=args.gripper_stable_delta,
+        stale_s=args.gripper_stale_s,
+        enabled=not args.no_gripper_gate,
+    )
+    guard = TransitionGuard(
+        meal_gate=gate,
+        gripper_gate=gripper_gate,
+        completion=parse_completion(args.gripper_completion),
+        entry=parse_entry(args.gripper_entry),
+        forbidden=parse_forbidden(args.forbid_transitions),
+        escapes=parse_escape(args.gripper_escape),
+        timeout_s=args.gripper_stage_timeout_s,
+    )
+
     if gate.enabled:
         print(
-            f"[gate] enabled url={args.meal_gate_url} policy={args.meal_gate_policy}",
+            f"[gate] meal enabled url={args.meal_gate_url} policy={args.meal_gate_policy}",
             flush=True,
         )
-        startup_binding = {binding.key: binding for binding in bindings}[default_key]
-        startup_decision = gate.check(startup_binding.label)
+    else:
+        print("[gate] meal gate disabled (--no_meal_gate)", flush=True)
+    if gripper_gate.enabled:
+        print(
+            f"[gate] gripper enabled closed<={args.gripper_closed_max:.4f} "
+            f"open>={args.gripper_open_min:.4f} hold={args.gripper_hold_s:.2f}s "
+            f"completion={args.gripper_completion} entry={args.gripper_entry} "
+            f"forbid={args.forbid_transitions} escape={args.gripper_escape}",
+            flush=True,
+        )
+    else:
+        print("[gate] gripper gate disabled (--no_gripper_gate)", flush=True)
+
+    bindings_by_key = {binding.key: binding for binding in bindings}
+    if gate.enabled or gripper_gate.enabled:
+        startup_binding = bindings_by_key[default_key]
+        startup_decision = guard.can_switch(startup_binding.label, time.monotonic())
         if not startup_decision.allowed:
             print(
                 f"[gate] 启动检查：{startup_decision.reason}"
-                f"（{describe(startup_decision.snapshot)}）",
+                f"（{describe(startup_decision.meal)}）",
                 flush=True,
             )
             redirect = None
@@ -797,8 +1078,9 @@ def main(argv: list[str] | None = None) -> None:
                     "[gate] 没有可用的回位检查点；仍按请求加载，请人工确认后再切换",
                     flush=True,
                 )
-    else:
-        print("[gate] disabled (--no_meal_gate)", flush=True)
+        else:
+            print(f"[gate] 启动检查通过：{startup_decision.reason}", flush=True)
+    guard.note_stage(bindings_by_key[default_key].label, time.monotonic())
 
     if args.torch_threads > 0:
         import torch
@@ -817,7 +1099,7 @@ def main(argv: list[str] | None = None) -> None:
         cache_size=args.cache_size,
         default_key=default_key,
     )
-    server = SwitchableServer(pool, args)
+    server = SwitchableServer(pool, args, gripper_gate)
 
     def _handle_signal(_signum, _frame):
         print("\n[server] shutdown signal received", flush=True)
@@ -826,7 +1108,7 @@ def main(argv: list[str] | None = None) -> None:
     signal.signal(signal.SIGINT, _handle_signal)
     signal.signal(signal.SIGTERM, _handle_signal)
 
-    keyboard = KeyboardController(pool, server, gate)
+    keyboard = KeyboardController(pool, server, gate, guard)
     keyboard.start()
     try:
         server.serve()
